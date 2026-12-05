@@ -1,11 +1,16 @@
-"""Interfaz gráfica Tkinter del analizador de consumo eléctrico (Paso 1)."""
+"""Interfaz gráfica Tkinter + Matplotlib del analizador de consumo eléctrico."""
 
 from __future__ import annotations
 
+import csv
+import json
 from pathlib import Path
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 from typing import Any
+
+from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
+from matplotlib.figure import Figure
 
 from energia.datos import ErrorDatosPotencia, TablaPotencias
 from energia.indexadores import (
@@ -189,6 +194,81 @@ def _escribir_texto_solo_lectura(widget: tk.Text, contenido: str) -> None:
     widget.configure(state="disabled")
 
 
+def _exportar_json_completo(
+    ruta_salida: Path,
+    analisis: dict[str, Any],
+    ruta_csv_origen: Path | None,
+) -> None:
+    """Exporta a JSON los resultados completos de C++ para A y B y su comparación."""
+    sel_a: SeleccionPotencias = analisis["seleccion_a"]
+    sel_b: SeleccionPotencias = analisis["seleccion_b"]
+    res_a: dict[str, Any] = analisis["resultado_a"]
+    res_b: dict[str, Any] = analisis["resultado_b"]
+    comparacion = comparar_selecciones(sel_a, res_a, sel_b, res_b)
+
+    payload = {
+        "archivo_origen": str(ruta_csv_origen) if ruta_csv_origen is not None else None,
+        "motor": analisis["motor"],
+        "dt_h": analisis["dt_h"],
+        "tarifa_cop_kwh": analisis["tarifa_cop_kwh"],
+        "seleccion_a": {
+            "indices_filas": list(sel_a.indices_filas),
+            "indices_columnas": list(sel_a.indices_columnas),
+            "equipos": list(sel_a.nombres_equipos),
+            "submatriz_w": sel_a.submatriz.tolist(),
+            "resultado_cpp": res_a,
+        },
+        "seleccion_b": {
+            "indices_filas": list(sel_b.indices_filas),
+            "indices_columnas": list(sel_b.indices_columnas),
+            "equipos": list(sel_b.nombres_equipos),
+            "submatriz_w": sel_b.submatriz.tolist(),
+            "resultado_cpp": res_b,
+        },
+        "comparacion_a_vs_b": comparacion,
+    }
+    ruta_salida.write_text(
+        json.dumps(payload, indent=2, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+
+
+def _exportar_csv_comparativa(ruta_salida: Path, analisis: dict[str, Any]) -> None:
+    """Exporta a CSV una única tabla con la comparativa A vs B."""
+    comparacion = comparar_selecciones(
+        analisis["seleccion_a"],
+        analisis["resultado_a"],
+        analisis["seleccion_b"],
+        analisis["resultado_b"],
+    )
+    with ruta_salida.open("w", encoding="utf-8", newline="") as archivo:
+        escritor = csv.writer(archivo)
+        escritor.writerow(
+            ["Seleccion", "Filas (base 0)", "Equipos", "Energia total (kWh)", "Costo (COP)"]
+        )
+        for clave in ("A", "B", "diferencia"):
+            fila = comparacion[clave]
+            filas_texto = (
+                ", ".join(str(idx) for idx in fila["filas"])
+                if isinstance(fila["filas"], list)
+                else str(fila["filas"])
+            )
+            equipos_texto = (
+                ", ".join(fila["equipos"])
+                if isinstance(fila["equipos"], list)
+                else str(fila["equipos"])
+            )
+            escritor.writerow(
+                [
+                    fila["etiqueta"],
+                    filas_texto,
+                    equipos_texto,
+                    f"{fila['energia_total_kwh']:.6g}",
+                    f"{fila['costo_cop']:.2f}",
+                ]
+            )
+
+
 class VentanaEnergia(tk.Tk):
     """Ventana principal de la aplicación de análisis de consumo eléctrico."""
 
@@ -258,7 +338,13 @@ class VentanaEnergia(tk.Tk):
             barra_superior,
             text="Ejecutar núcleo C++",
             command=self._al_ejecutar_nucleo,
-        ).grid(row=0, column=6)
+        ).grid(row=0, column=6, padx=(0, 8))
+
+        ttk.Button(
+            barra_superior,
+            text="Exportar resultados...",
+            command=self._al_exportar_resultados,
+        ).grid(row=0, column=7)
 
         # 2. Zona media: mapa índice -> equipo y paneles de selección A y B
         zona_media = ttk.Frame(contenedor)
@@ -395,6 +481,17 @@ class VentanaEnergia(tk.Tk):
             columna_grid=1,
         )
 
+        tab_grafica = ttk.Frame(cuaderno, padding=8)
+        tab_grafica.columnconfigure(0, weight=1)
+        tab_grafica.rowconfigure(0, weight=1)
+        cuaderno.add(tab_grafica, text="Gráfica")
+
+        self._figura = Figure(figsize=(8.5, 3.2), dpi=100)
+        self._ejes = self._figura.add_subplot(111)
+        self._canvas_grafica = FigureCanvasTkAgg(self._figura, master=tab_grafica)
+        self._canvas_grafica.get_tk_widget().grid(row=0, column=0, sticky="nsew")
+        self._limpiar_grafica()
+
     def _crear_visor_submatriz(
         self,
         parent: ttk.Frame,
@@ -524,8 +621,12 @@ class VentanaEnergia(tk.Tk):
         panel = self._paneles[clave]
         modo = panel["modo"].get()
         columnas_opc = _parsear_columnas_opcionales(panel["columnas"].get())
+        panel = self._paneles[clave]
+        modo = panel["modo"].get()
 
         try:
+            columnas_opc = _parsear_columnas_opcionales(panel["columnas"].get())
+    
             if modo == "listas":
                 filas = _parsear_lista_enteros(panel["filas"].get(), f"Filas ({clave})")
                 columnas = (
@@ -559,6 +660,56 @@ class VentanaEnergia(tk.Tk):
 
         raise ErrorSeleccion(f"Modo de selección desconocido en {clave}: '{modo}'.")
 
+    def _limpiar_grafica(self) -> None:
+        """Restablece la gráfica Matplotlib a su estado vacío con ejes y unidades."""
+        self._ejes.clear()
+        self._ejes.set_title("Potencia total por intervalo (Selección A vs Selección B)")
+        self._ejes.set_xlabel("Índice de intervalo (base 0)")
+        self._ejes.set_ylabel("Potencia total (W)")
+        self._ejes.grid(True, linestyle=":", alpha=0.6)
+        self._figura.tight_layout()
+        self._canvas_grafica.draw_idle()
+
+    def _actualizar_grafica(
+        self,
+        seleccion_a: SeleccionPotencias,
+        resultado_a: dict[str, Any],
+        seleccion_b: SeleccionPotencias,
+        resultado_b: dict[str, Any],
+    ) -> None:
+        """Dibuja la potencia total por intervalo (W) de A y B frente al índice original."""
+        self._ejes.clear()
+        indices_a = list(seleccion_a.indices_filas)
+        potencias_a = list(resultado_a["potencia_total_por_intervalo_w"])
+        indices_b = list(seleccion_b.indices_filas)
+        potencias_b = list(resultado_b["potencia_total_por_intervalo_w"])
+
+        self._ejes.plot(
+            indices_a,
+            potencias_a,
+            marker="o",
+            linewidth=1.8,
+            label="Selección A",
+        )
+        self._ejes.plot(
+            indices_b,
+            potencias_b,
+            marker="s",
+            linestyle="--",
+            linewidth=1.8,
+            label="Selección B",
+        )
+
+        ticks_x = sorted(set(indices_a) | set(indices_b))
+        self._ejes.set_xticks(ticks_x)
+        self._ejes.set_title("Potencia total por intervalo (Selección A vs Selección B)")
+        self._ejes.set_xlabel("Índice de intervalo (base 0)")
+        self._ejes.set_ylabel("Potencia total (W)")
+        self._ejes.grid(True, linestyle=":", alpha=0.6)
+        self._ejes.legend(loc="best")
+        self._figura.tight_layout()
+        self._canvas_grafica.draw_idle()
+
     def _limpiar_resultados(self) -> None:
         """Limpia los resultados mostrados cuando se carga una tabla nueva."""
         self._ultimo_analisis = None
@@ -568,6 +719,7 @@ class VentanaEnergia(tk.Tk):
         _escribir_texto_solo_lectura(self._texto_energia_equipos, "")
         _escribir_texto_solo_lectura(self._texto_submatriz_a, "")
         _escribir_texto_solo_lectura(self._texto_submatriz_b, "")
+        self._limpiar_grafica()
 
     def _actualizar_mapa_equipos(self) -> None:
         """Actualiza la tabla de referencia índice base cero -> nombre de equipo."""
@@ -716,6 +868,57 @@ class VentanaEnergia(tk.Tk):
         _escribir_texto_solo_lectura(
             self._texto_submatriz_b,
             _formatear_submatriz_texto(seleccion_b),
+        )
+        self._actualizar_grafica(
+            seleccion_a=seleccion_a,
+            resultado_a=resultado_a,
+            seleccion_b=seleccion_b,
+            resultado_b=resultado_b,
+        )
+
+    def _al_exportar_resultados(self) -> None:
+        """Evento del botón 'Exportar resultados...': guarda resultados en JSON o CSV."""
+        if self._ultimo_analisis is None:
+            messagebox.showwarning(
+                "Sin resultados para exportar",
+                "Primero carga un archivo CSV y pulsa 'Ejecutar núcleo C++' antes de exportar.",
+                parent=self,
+            )
+            return
+
+        ruta_texto = filedialog.asksaveasfilename(
+            parent=self,
+            title="Exportar resultados",
+            defaultextension=".json",
+            filetypes=[
+                ("Archivo JSON (*.json)", "*.json"),
+                ("Tabla comparativa CSV (*.csv)", "*.csv"),
+            ],
+        )
+        if not ruta_texto:
+            return
+
+        ruta = Path(ruta_texto)
+        extension = ruta.suffix.lower()
+        try:
+            if extension == ".csv":
+                _exportar_csv_comparativa(ruta, self._ultimo_analisis)
+            elif extension in ("", ".json"):
+                if extension == "":
+                    ruta = ruta.with_suffix(".json")
+                _exportar_json_completo(ruta, self._ultimo_analisis, self._ruta_csv)
+            else:
+                raise ValueError(
+                    f"Extensión '{ruta.suffix}' no soportada. Usa '.json' o '.csv'."
+                )
+        except (OSError, ValueError, TypeError) as exc:
+            messagebox.showerror("Error al exportar", str(exc), parent=self)
+            return
+
+        messagebox.showinfo(
+            "Exportación completada",
+            f"Resultados exportados correctamente en:\n{ruta}",
+            parent=self,
         )
 
 
